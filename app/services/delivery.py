@@ -15,13 +15,16 @@ from aiogram.types import FSInputFile, Message
 
 from app.config import Config
 from app.models import Course, Item
-from app.services.fetch import TooBig, looks_like_video, materialize
+from app.services.fetch import DrmError, TooBig, is_pdf, looks_like_video, materialize
+from app.services.split import SplitError, split_file
 from app.utils.http import FetchError
 from app.utils.text import esc, human_size, safe_name, short
 
 log = logging.getLogger(__name__)
 
 _CANCEL: dict[int, bool] = {}
+
+MAX_ATTEMPTS = 3
 
 
 def request_cancel(chat_id: int) -> None:
@@ -41,6 +44,7 @@ class DeliveryStats:
     sent: int = 0
     skipped: int = 0
     failed: int = 0
+    parts: int = 0
     stopped: bool = False
     errors: list[str] = field(default_factory=list)
 
@@ -49,8 +53,10 @@ class DeliveryStats:
         self.errors = self.errors[-6:]
 
 
-def _caption(item: Item, index: int, total: int) -> str:
+def _caption(item: Item, index: int, total: int, part: Optional[tuple[int, int]] = None) -> str:
     head = f"{index}/{total} · {esc(item.title)}"
+    if part and part[1] > 1:
+        head += f" (part {part[0]}/{part[1]})"
     if len(head) > 950:
         head = head[:940] + "…"
     return head
@@ -63,8 +69,10 @@ async def send_one(
     item: Item,
     index: int,
     total: int,
+    *,
+    part: Optional[tuple[int, int]] = None,
 ) -> None:
-    caption = _caption(item, index, total)
+    caption = _caption(item, index, total, part)
     if looks_like_video(path, item):
         try:
             await bot.send_chat_action(chat_id, "upload_video")
@@ -81,6 +89,33 @@ async def send_one(
             raise
     await bot.send_chat_action(chat_id, "upload_document")
     await bot.send_document(chat_id, FSInputFile(path, filename=path.name), caption=caption)
+
+
+async def _fetch_with_retries(
+    session: aiohttp.ClientSession,
+    item: Item,
+    work_dir: Path,
+    cfg: Config,
+    headers: Optional[dict[str, str]],
+    limit: int,
+) -> Path:
+    last: Optional[Exception] = None
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            return await materialize(
+                session, item, work_dir, cfg=cfg, headers=headers, max_bytes=limit
+            )
+        except TooBig:
+            raise
+        except FetchError as exc:
+            last = exc
+            if attempt < MAX_ATTEMPTS:
+                await asyncio.sleep(1.2 * attempt)
+        except (asyncio.TimeoutError, OSError) as exc:
+            last = exc
+            if attempt < MAX_ATTEMPTS:
+                await asyncio.sleep(1.2 * attempt)
+    raise last or FetchError("download failed")
 
 
 async def deliver_series(
@@ -125,23 +160,59 @@ async def deliver_series(
                     pass
 
             path: Optional[Path] = None
+            parts: list[Path] = []
             try:
-                path = await materialize(
-                    session, item, work_dir, cfg=cfg, headers=headers, max_bytes=limit
+                # download up to the download cap, then split to fit the upload limit
+                path = await _fetch_with_retries(
+                    session, item, work_dir, cfg, headers, cfg.max_download_bytes
                 )
-                await send_one(bot, chat_id, path, item, index, total)
+
+                if path.stat().st_size > limit:
+                    if not cfg.split_large or not (looks_like_video(path, item) or is_pdf(path, item)):
+                        raise TooBig(f"over {human_size(limit)}")
+                    try:
+                        parts = await split_file(
+                            path,
+                            limit,
+                            ffmpeg_bin=cfg.ffmpeg_bin,
+                            max_parts=cfg.max_split_parts,
+                        )
+                    except SplitError as exc:
+                        raise TooBig(f"over {human_size(limit)} and could not be split ({exc})") from exc
+
+                send_parts = parts or [path]
+                width = len(send_parts)
+                for number, part_path in enumerate(send_parts, start=1):
+                    if is_cancelled(chat_id):
+                        stats.stopped = True
+                        break
+                    await send_one(
+                        bot, chat_id, part_path, item, index, total,
+                        part=(number, width) if width > 1 else None,
+                    )
+                    stats.parts += 1
+
                 stats.sent += 1
                 if on_sent:
                     await on_sent(1)
                 if persist:
                     await persist(index)
-            except TooBig:
+            except DrmError:
                 stats.skipped += 1
-                stats.note_error(f"{short(item.title, 40)}: bigger than {human_size(limit)}")
+                stats.note_error(f"{short(item.title, 36)}: DRM protected")
+                await bot.send_message(
+                    chat_id,
+                    f"🔒 {esc(short(item.title, 60))}\n"
+                    "This lesson is DRM protected (Widevine/PlayReady), so its video cannot be "
+                    f"downloaded. The link is still in the txt:\n{item.url}",
+                )
+            except TooBig as exc:
+                stats.skipped += 1
+                stats.note_error(f"{short(item.title, 40)}: {exc}")
                 await bot.send_message(
                     chat_id,
                     f"⚠️ {esc(short(item.title, 60))}\n"
-                    f"File is over the {cfg.max_upload_mb} MB upload limit — link kept in the txt:\n"
+                    f"Too big to upload ({exc}, limit {human_size(limit)}) — link kept in the txt:\n"
                     f"{item.url}",
                 )
             except (FetchError, asyncio.TimeoutError, OSError) as exc:
@@ -156,6 +227,14 @@ async def deliver_series(
                 stats.note_error(f"{short(item.title, 40)}: {type(exc).__name__}")
                 log.exception("unexpected item error")
             finally:
+                for extra in parts:
+                    if extra.exists():
+                        try:
+                            extra.unlink()
+                        except OSError:
+                            pass
+                if parts:
+                    shutil.rmtree(parts[0].parent, ignore_errors=True)
                 if path and path.exists():
                     try:
                         path.unlink()
@@ -164,6 +243,8 @@ async def deliver_series(
 
             if pause and index < total:
                 await asyncio.sleep(pause)
+        else:
+            stats.stopped = is_cancelled(chat_id)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
         clear_cancel(chat_id)
