@@ -1,0 +1,34 @@
+{
+  "id": "kgs",
+  "name": "KGS",
+  "match": ["kgs", "kgsonline", "kgscareer"],
+  "base": "https://api.kgs.example.com",
+  "_note": "PLACEHOLDERS. Open the KGS app/web with a proxy (Charles / mitmproxy / browser devtools), open one batch, copy the real API host + paths below. Nothing else in the code needs to change.",
+  "auth": {
+    "required": true,
+    "hint": "Send /token kgs <access token>  OR  /login kgs <user> <pass>",
+    "login": {
+      "method": "POST",
+      "path": "/v1/auth/login",
+      "json": { "username": "{username}", "password": "{password}" },
+      "token_path": "data.access_token"
+    },
+    "header": "Authorization",
+    "value": "Bearer {token}"
+  },
+  "batch": {
+    "method": "GET",
+    "path": "/v1/batches/{batch_id}",
+    "id": { "query": "batch_id", "regex": "batch(?:Id|_id)=([A-Za-z0-9_-]+)", "last_path": true },
+    "items_path": "data.subjects",
+    "title_path": "data.batch_name",
+    "map": {
+      "title": ["title", "name", "topic"],
+      "section": ["subject", "subject_name"],
+      "chapter": ["chapter", "chapter_name"],
+      "video": ["video_url", "videoUrl", "hls_url", "url"],
+      "pdf": ["pdf_url", "pdfUrl", "notes_url", "attachment"]
+    },
+    "pagination": { "next_path": "data.next", "max_pages": 10 }
+  }
+}

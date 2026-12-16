@@ -1,0 +1,31 @@
+# Render Blueprint — free web service (Docker).
+# New + → Blueprint → pick this repo → Apply. Render fills in the rest.
+services:
+  - type: web
+    name: batchx-bot
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      # Fill these two in the Render dashboard after the first apply (never commit them).
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      # Keep the backlog of messages that arrived while the free instance was asleep.
+      - key: DROP_PENDING_UPDATES
+        value: "false"
+      - key: DATA_DIR
+        value: /app/data
+      - key: REQUIRE_APPROVAL
+        value: "true"
+      - key: PUBLIC_MODE
+        value: "true"
+      - key: MAX_UPLOAD_MB
+        value: "49"
+      - key: SEND_DELAY
+        value: "1.2"
+      - key: LOG_LEVEL
+        value: INFO

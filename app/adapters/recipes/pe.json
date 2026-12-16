@@ -1,0 +1,33 @@
+{
+  "id": "pe",
+  "name": "PE",
+  "match": ["pe.example", "physicswallah", "pw.live", "penew"],
+  "base": "https://api.pe.example.com",
+  "_note": "PLACEHOLDERS. Capture the real batch endpoint from the PE app (mitmproxy on your phone is the fastest way), then paste it here. Token auth is the default; drop the whole auth.login block if your account only gives you a bearer token.",
+  "auth": {
+    "required": true,
+    "hint": "Send /token pe <access token>  OR  /login pe <phone> <password>",
+    "login": {
+      "method": "POST",
+      "path": "/api/v2/login",
+      "data": { "phone": "{phone}", "password": "{password}" },
+      "token_path": "data.token"
+    },
+    "header": "Authorization",
+    "value": "Bearer {token}"
+  },
+  "batch": {
+    "method": "GET",
+    "path": "/api/v2/batches/{batch_id}/content",
+    "id": { "query": "batchId", "regex": "batch[_-]?id[\"'=:]+([A-Za-z0-9_-]+)", "last_path": true },
+    "items_path": "data.contents",
+    "title_path": "data.batch_title",
+    "map": {
+      "title": ["title", "name", "topic_name"],
+      "section": ["subject", "subject_name"],
+      "chapter": ["chapter", "chapter_name"],
+      "video": ["video_url", "hls", "m3u8_url", "videoUrl"],
+      "pdf": ["pdf_url", "notes", "pdfUrl", "document"]
+    }
+  }
+}

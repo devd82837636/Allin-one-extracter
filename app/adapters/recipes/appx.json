@@ -1,0 +1,33 @@
+{
+  "id": "appx",
+  "name": "APPX",
+  "match": ["appx", "appx.co", "appxclass"],
+  "base": "https://api.appx.example.com",
+  "_note": "PLACEHOLDERS. Fill base + paths from a captured request. If APPX hands out a cookie session instead of a bearer token, delete auth.header/value and use /cookie appx <cookie string> instead — cookies are sent as-is.",
+  "auth": {
+    "required": true,
+    "hint": "Send /token appx <access token>  OR  /login appx <user> <pass>  OR  /cookie appx <cookies>",
+    "login": {
+      "method": "POST",
+      "path": "/api/login",
+      "json": { "email": "{email}", "password": "{password}" },
+      "token_path": "data.accessToken"
+    },
+    "header": "Authorization",
+    "value": "Bearer {token}"
+  },
+  "batch": {
+    "method": "GET",
+    "path": "/api/course/{batch_id}",
+    "id": { "query": "id", "regex": "course/?([A-Za-z0-9_-]{4,})", "last_path": true },
+    "items_path": "data.lessons",
+    "title_path": "data.title",
+    "map": {
+      "title": ["title", "lesson_name", "name"],
+      "section": ["subject", "module"],
+      "chapter": ["chapter", "topic"],
+      "video": ["video_url", "videoUrl", "stream_url", "hls_url"],
+      "pdf": ["pdf_url", "notes_url", "pdfUrl"]
+    }
+  }
+}

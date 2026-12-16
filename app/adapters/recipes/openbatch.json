@@ -1,0 +1,23 @@
+{
+  "id": "openbatch",
+  "name": "OpenBatch (public JSON, no login)",
+  "match": ["openbatch.example.com"],
+  "base": "https://openbatch.example.com",
+  "_note": "Working example of a no-login JSON batch. Duplicate this file for any site that returns batch content as JSON without auth: set match -> base -> batch.path. auth.required=false means the bot never asks for a token.",
+  "auth": { "required": false },
+  "batch": {
+    "method": "GET",
+    "path": "/api/batch/{batch_id}",
+    "id": { "query": "batch_id", "last_path": true },
+    "items_path": "data.items",
+    "title_path": "data.batch_name",
+    "map": {
+      "title": ["title"],
+      "section": ["subject"],
+      "chapter": ["chapter"],
+      "video": ["video_url"],
+      "pdf": ["pdf_url"]
+    },
+    "pagination": { "next_path": "data.next", "max_pages": 5 }
+  }
+}
