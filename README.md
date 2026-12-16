@@ -20,6 +20,18 @@ Multiple users, but every switch, quota and permission lives in the admin's hand
   - plus **no-login mode**: any public batch/page link is scraped with zero setup
 - **Pluggable adapters** — one small JSON recipe per site (`app/adapters/recipes/*.json`).
   Adding a new coaching app never touches the code.
+- **Universal reader (no recipe needed)** — for any site it has never seen, the bot reads the
+  page, then the JSON behind it (common `/api/v1/batch/<id>`, `/api/v1/courses/<id>/content`
+  shapes, plus every endpoint it can find in inline scripts), and harvests every video and
+  document URL in the response with its title. Unknown coaching app → paste the link, done.
+- **One-command recipe builder** — send `/learn` a cURL command or a `.har` capture from the
+  app; the bot finds the request that carries the files, detects the auth header, the batch id
+  position and the item/title/video/pdf keys, then writes a ready recipe to `data/recipes/`.
+- **Big files are split, not skipped** — anything above the upload cap is downloaded, cut into
+  ordered parts (stream copy when keyframes allow, otherwise a fast re-encode) and sent as
+  `part 1/4, 2/4, …`. Long-GOP, high-bitrate and VFR files included.
+- **DRM detected early** — Widevine/PlayReady lessons are reported with their link instead of
+  failing inside ffmpeg.
 - **Structured txt export** — kind / index / subject / chapter / title + URL, machine-readable,
   and readable by the bot again (round-trip safe, unit tested).
 - **Series sender** — downloads each item (HLS `.m3u8` is remuxed to `.mp4` with ffmpeg),
@@ -122,6 +134,7 @@ https://example.com/motion1.pdf
 | `/token <site> <token>` | save a bearer token |
 | `/login <site> <user> <pass>` | save a login (bot fetches the token itself) |
 | `/cookie <site> <cookies>` | save a cookie string |
+| `/learn <curl …>` or `/learn` + send a `.har` | turn one captured request into a working recipe (saved to `data/recipes/`) |
 | `/creds` | which logins are stored |
 | `/logout [site]` | forget creds |
 | `/account` | status, quotas, usage |
@@ -137,8 +150,9 @@ Send a `.txt` document at any time → import → “Send all N files”.
 ## How extraction works
 
 ```
-url ──► adapter.matches() ──► RecipeAdapter (site needs login/token)
-                          └─► PublicHtmlAdapter (public page, no auth)
+url ──► adapter.matches() ──► RecipeAdapter      (site has a recipe: login/token JSON API)
+                          ├─► AutoAdapter        (never-seen site: page + JSON sniffing)
+                          └─► PublicHtmlAdapter  (plain public page)
                                      │
                                      ▼
                              Course(items[])  ──► txt file ──► Telegram
@@ -148,20 +162,41 @@ url ──► adapter.matches() ──► RecipeAdapter (site needs login/token)
                         txt uploaded ◄──────────┘
                                      │
                                      ▼
-                     download ─► (HLS? ffmpeg remux) ─► send_video / send_document
-                                     │                        │
+        download ─► over the cap? split into parts ─► send_video / send_document
+                          (HLS? ffmpeg remux)               │
                                      └──── cursor++ per file ─┘
 ```
 
+Adapters are tried in order and the first one that returns real files wins; if a named recipe
+is stale or half-filled, the bot retries with `auto` and then `public`, so a broken recipe
+never means a dead batch.
+
 `RecipeAdapter` handles: query/regex/path batch-id extraction, login POST → `token_path`,
 custom auth header, pagination (`next_path`), and a field map that can emit a video **and**
-a PDF from the same lesson object.
+a PDF from the same lesson object. `AutoAdapter` needs no recipe: it reads the page, follows
+the in-page/API responses course apps usually use, and harvests every media URL it can reach
+(`app/services/deepscan.py`).
 
 ---
 
 ## Adding / fixing a coaching platform
 
 You need **one captured request** per platform — the batch content endpoint as the app makes it.
+
+### Fastest way: let the bot write the recipe
+
+1. Capture one request from the app: mitmproxy / HTTP Toolkit / Charles, or devtools → Network,
+   right-click the request that returns the lesson list → **Copy as cURL**. A full `.har`
+   export works the same way.
+2. In the bot: `/learn <paste the cURL>` — or send `/learn`, then the `.har` file.
+
+The builder picks the request that actually carries media, reads the auth header, works out
+where the batch id sits in the URL, locates the item list and the title / video / pdf keys,
+optionally re-runs the request to verify it returns files, and saves
+`data/recipes/<site>.json`. Restart (or just paste a batch link — new recipes load on start)
+and it is live. `/learn` with no argument shows the expected format.
+
+### Manual way: write the recipe JSON
 
 1. Open the app/web on a phone or desktop with a proxy (**mitmproxy**, **Charles**, or browser
    devtools → Network), open one batch, find the JSON request that returns the lesson list.
@@ -222,8 +257,17 @@ shape to fill in, not working endpoints. `openbatch.json` is a working example o
 no-login JSON batch.
 
 **Public pages need no recipe at all:** the built-in scraper pulls every `mp4 / m3u8 / mpd /
-webm / mkv / pdf` link out of the HTML, out of inline `<script>` JSON, and out of relative
-`<a href>` links.
+webm / mkv / pdf / notes` link out of the HTML, out of inline `<script>` JSON, and out of
+relative `<a href>` links.
+
+**Unknown platform with an API?** The universal reader (`auto`) tries the request shapes course
+apps usually use — `/api/batch/<id>`, `/api/v1/batches/<id>`, `/api/course/<id>/content`,
+`/api/v1/courses/<id>/items`, … — plus any endpoint it can find inside the page's scripts,
+then walks whatever JSON comes back and keeps every field whose value is a real file
+(`video_url`, `hls_url`, `play_url`, `file`, `download_url`, `pdf_url`, `notes_url`, … with
+the nearest `title` / `chapter` / `subject` as its name). Auth is optional: with `/token`,
+`/login` or `/cookie` saved it sends them; without them it tries the public request.
+If a login is required and nothing is stored, the bot says so instead of returning an empty txt.
 
 ---
 
@@ -250,9 +294,14 @@ Everything is stored in SQLite (`data/batchx.sqlite3`), so restarts keep your se
 
 ## Limits and behaviour
 
-- Upload cap defaults to **49 MB** — the Telegram cloud bot limit is 50 MB. Items over the cap
-  are skipped with a message that keeps the link (so nothing is silently lost). If you run a
-  **local Bot API server**, raise `MAX_UPLOAD_MB` accordingly.
+- Upload cap defaults to **49 MB** — the Telegram cloud bot limit is 50 MB. A file bigger than
+  the cap is **split into ordered parts** and sent one after another (`part 1/4 … 4/4`):
+  stream copy when the video has usable keyframes, otherwise a fast re-encode sized to the
+  budget. `SPLIT_LARGE_FILES=false` turns that off and falls back to "skip + keep the link".
+  If you run a **local Bot API server**, raise `MAX_UPLOAD_MB` accordingly.
+- Download cap is separate (`MAX_DOWNLOAD_MB`, default 900) — it has to stay above the upload
+  cap, otherwise oversized files would never be fetched and could never be split.
+- Videos protected by Widevine/PlayReady are reported with their link; the link stays in the txt.
 - One extraction produces one txt + one job. The series sender is per chat; `/stop` finishes
   the current file and stops.
 - Failures are per item: one dead link does not kill the rest of the series.
@@ -273,19 +322,23 @@ app/
   adapters/
     base.py                  BaseAdapter + Ctx
     public_html.py            no-login HTML/JSON scraper
+    universal.py              universal reader: any site, any JSON shape, no recipe
     recipe_api.py             config-driven JSON API adapter (login + token + pagination)
     recipes/*.json            one file per coaching platform
   export/txt.py               render / parse / filename / summary
   services/
-    extract.py                adapter pick + cleanup + caps
+    extract.py                adapter pick + fallback chain + cleanup + caps
+    deepscan.py               media harvesting from arbitrary JSON/HTML
+    recipe_builder.py         cURL / .har → recipe JSON (/learn)
     fetch.py                  download, HLS→mp4, size guard
-    delivery.py               series sender (per-item retry, progress, cancel)
+    split.py                  oversized video/PDF → ordered parts
+    delivery.py               series sender (retry, split, progress, cancel)
     creds.py                  encrypted credential storage helpers
   handlers/
     common.py                 access middleware, quotas, txt delivery
     user.py                   user commands, extract flow, txt import, series
     admin.py                  admin panel
-tests/                       txt round-trip, adapters, path helpers (13 tests)
+tests/                       txt round-trip, adapters, universal reader, /learn, splitting (24 tests)
 ```
 
 ---
