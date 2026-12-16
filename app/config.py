@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -51,10 +51,21 @@ class Config:
     ffmpeg_bin: str
     log_level: str
     drop_pending_updates: bool
+    # Big files: cut them into ordered parts instead of skipping them.
+    # A file is always downloaded first (up to max_download_mb), then split to fit
+    # the upload limit — otherwise "too big" would mean "never split".
+    split_large: bool = True
+    max_split_parts: int = 30
+    max_download_mb: int = 900
+    user_recipes_dir: Path = field(default_factory=lambda: Path("./data/recipes"))
 
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def max_download_bytes(self) -> int:
+        return max(self.max_upload_bytes, self.max_download_mb * 1024 * 1024)
 
 
 def load_config() -> Config:
@@ -95,4 +106,8 @@ def load_config() -> Config:
         # On a host that sleeps (e.g. Render free) keep the offline backlog:
         # messages sent while the instance was asleep are processed on wake-up.
         drop_pending_updates=_bool("DROP_PENDING_UPDATES", True),
+        split_large=_bool("SPLIT_LARGE_FILES", True),
+        max_split_parts=max(2, _int("MAX_SPLIT_PARTS", 30)),
+        max_download_mb=max(1, _int("MAX_DOWNLOAD_MB", 900)),
+        user_recipes_dir=data_dir / "recipes",
     )

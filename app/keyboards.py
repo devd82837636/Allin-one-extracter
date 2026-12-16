@@ -7,6 +7,7 @@ def menu(is_admin: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(text="📥 How to extract", callback_data="ui:howto")],
         [InlineKeyboardButton(text="🔑 My logins", callback_data="ui:creds")],
+        [InlineKeyboardButton(text="🧪 Teach a new site", callback_data="ui:learn")],
         [InlineKeyboardButton(text="📊 My usage", callback_data="ui:usage")],
     ]
     if is_admin:
