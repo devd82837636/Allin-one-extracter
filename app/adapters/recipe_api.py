@@ -66,6 +66,8 @@ class RecipeAdapter(BaseAdapter):
         target = path if path.startswith("http") else self.base + ("" if path.startswith("/") else "/") + path
         extra_headers = {str(k): str(v) for k, v in (batch.get("headers") or {}).items()}
         all_headers = {**headers, **extra_headers}
+        batch_json = fill(batch.get("json"), {"batch_id": batch_id}) if batch.get("json") else None
+        batch_data = fill(batch.get("data"), {"batch_id": batch_id}) if batch.get("data") else None
 
         items: list[Item] = []
         page = 0
@@ -81,6 +83,8 @@ class RecipeAdapter(BaseAdapter):
                     headers=all_headers or None,
                     cookies=cookies or None,
                     method=str(batch.get("method") or "GET"),
+                    json_body=batch_json,
+                    data=batch_data,
                 )
             except FetchError as exc:
                 if page == 1:
