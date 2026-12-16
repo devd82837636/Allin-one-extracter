@@ -7,7 +7,7 @@ from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Message
 
-from app.adapters import adapter_by_id, recipe_adapters
+from app.adapters import adapter_by_id, recipe_adapters, register_recipe, save_recipe
 from app.adapters.base import AdapterError, Ctx
 from app.config import Config
 from app.db import Database
@@ -23,6 +23,14 @@ from app.models import Course
 from app.services.creds import describe_creds, encode, load_creds, download_headers
 from app.services.delivery import deliver_series, request_cancel
 from app.services.extract import do_extract
+from app.services.recipe_builder import (
+    build_recipe,
+    hydrate_calls,
+    parse_curl,
+    parse_har,
+    recipe_summary,
+    safe_site_id,
+)
 from app.utils.crypto import SecretBox
 from app.utils.http import make_session
 from app.utils.text import esc, looks_like_url, short
@@ -45,7 +53,14 @@ HELP = (
     "/creds — what is stored · /logout &lt;site&gt; — forget it\n\n"
     "<b>Sites you can name in those commands</b>\n"
     "{sites}\n\n"
-    "Public links (no login at all) work with no setup — just paste them.\n\n"
+    "<b>4. A site that is not listed yet</b>\n"
+    "Just paste the link: the universal reader opens the page, the JSON inside it, its XHR "
+    "endpoints and the player pages, and keeps every video and PDF it finds.\n"
+    "If the app is API-only (nothing on the page), teach the bot once:\n"
+    "<code>/learn kgs https://app.example.com/batch/123</code> then send one cURL copied from "
+    "that app (or a .har capture). The bot builds the adapter itself, tests it on the link, "
+    "and keeps it.\n\n"
+    "Big lectures/PDFs over the upload limit are split into ordered parts and sent anyway.\n\n"
     "/account — limits and today's usage\n"
     "/stop — stop a running series · /resume — continue the last one"
 )
@@ -217,6 +232,130 @@ async def cmd_logout(message: Message, command: CommandObject, db: Database, use
     await message.answer("🧹 Cleared." if not site else f"🧹 Cleared <code>{site}</code>.")
 
 
+# ---------------------------------------------------------------- learn a site
+LEARN_HELP = (
+    "<b>Teach the bot a coaching app it does not know yet</b>\n\n"
+    "1) <code>/learn &lt;site id&gt; &lt;one batch link&gt;</code>\n"
+    "2) Send one capture of that app:\n"
+    "   • the request as cURL — in devtools → Network, right click the request → "
+    "Copy → Copy as cURL\n"
+    "   • or a .har file exported from devtools / HTTP Toolkit / Proxyman / Charles\n\n"
+    "Pick the request whose response contains the lesson list (you will see "
+    ".mp4 / .m3u8 / .pdf inside it), not the login call.\n"
+    "The bot works out the endpoint, the batch id, the item list and the "
+    "title/video/PDF keys, tests it on your link, and saves it.\n"
+    "After that: <code>/extract &lt;site id&gt; &lt;batch link&gt;</code> works like any built-in site."
+)
+
+
+@router.message(Command("learn"))
+async def cmd_learn(message: Message, command: CommandObject, user):
+    args = (command.args or "").strip()
+    if not args:
+        await message.answer(LEARN_HELP)
+        return
+    bits = args.split(maxsplit=1)
+    site = safe_site_id(bits[0])
+    batch = bits[1].strip() if len(bits) > 1 else ""
+    if batch and not looks_like_url(batch):
+        await message.answer(
+            "Usage: <code>/learn &lt;site id&gt; &lt;batch link&gt;</code> — "
+            "the second part must be a link."
+        )
+        return
+    set_pending(message.from_user.id, "learn", site=site, batch=batch)
+    await message.answer(
+        f"🧪 Learning <b>{esc(site)}</b>.\n\nNow send the capture: one cURL from that app "
+        "(Copy as cURL) or a .har file. Choose the request that returns the lesson list."
+    )
+
+
+@router.callback_query(F.data == "ui:learn")
+async def cb_learn(cb: CallbackQuery):
+    await cb.answer()
+    await cb.message.answer(LEARN_HELP)
+
+
+async def _learn_from_capture(
+    message: Message,
+    pending: dict,
+    text: str,
+    db,
+    cfg,
+    secret,
+    user,
+    adapters,
+    is_admin: bool,
+    is_har: bool,
+) -> None:
+    site = safe_site_id(str(pending.get("site") or "site"))
+    batch = str(pending.get("batch") or "")
+    calls = parse_har(text) if is_har else [c for c in [parse_curl(text)] if c]
+    if not calls:
+        await message.answer(
+            "🤔 I could not read that capture. Send a real cURL (starting with <code>curl</code>) "
+            "or a .har file, and keep /learn &lt;site&gt; in mind."
+        )
+        return
+
+    status = await message.answer("🔧 Reading that capture…")
+    # "Copy as cURL" carries the request only — send it once so we can see the reply.
+    if not any(call.response for call in calls):
+        await status.edit_text("🔧 Sending that request once to read its response…")
+        try:
+            async with make_session(cfg.download_timeout) as session:
+                await hydrate_calls(calls, session)
+        except Exception:  # noqa: BLE001 - replay must never kill /learn
+            log.exception("replay failed for %s", site)
+
+    await status.edit_text("🔧 Building the adapter from that capture…")
+    recipe = build_recipe(site, calls, batch, name=site.upper())
+    if not recipe:
+        await status.edit_text(
+            "❌ None of the requests in that capture returned video or PDF links.\n"
+            "Pick the request that loads the lesson list (open it in devtools and check the "
+            "Response tab — it should contain .mp4 / .m3u8 / .pdf), then send it again."
+        )
+        return
+
+    save_recipe(cfg, recipe)
+    register_recipe(adapters, recipe)
+    await db.log_event(int(user["tg_id"]), "recipe_saved", site)
+
+    lines = ["✅ Adapter saved.", recipe_summary(recipe)]
+    course = None
+    if batch:
+        try:
+            creds = await load_creds(db, secret, int(user["tg_id"]), site)
+            async with make_session(cfg.download_timeout) as session:
+                ctx = Ctx(session=session, cfg=cfg, tg_id=int(user["tg_id"]))
+                result = await do_extract(adapters, ctx, batch, creds, site)
+            course = result.course
+            lines.append(
+                f"\nTest on your link: <b>{len(course.items)}</b> files — {esc(course.title)}"
+            )
+        except AdapterError as exc:
+            lines.append(f"\n⚠️ Test failed: {esc(short(str(exc), 180))}")
+            lines.append(
+                f"The recipe is saved. Add a token with <code>/token {site} &lt;token&gt;</code> "
+                "and paste the link, or send another capture."
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("learn test crashed")
+            lines.append(f"\n⚠️ Test crashed: {esc(short(str(exc), 140))}")
+
+    await status.edit_text("\n".join(lines))
+
+    if course is not None:
+        await send_course_txt(message.bot, message.chat.id, course, cfg)
+        job_id = await db.create_job(int(user["tg_id"]), course.to_json())
+        if await db.get_bool("series_enabled"):
+            await message.answer(
+                f"That txt holds {len(course.items)} links. Upload the actual files here, one by one?",
+                reply_markup=confirm_series(job_id, len(course.items)),
+            )
+
+
 # ---------------------------------------------------------------- extract
 @router.message(Command("extract"))
 async def cmd_extract(message: Message, command: CommandObject, db, cfg, secret, user, adapters, is_admin):
@@ -265,7 +404,7 @@ async def _extract_flow(message, url, db, cfg, secret, user, adapters, is_admin,
         await message.answer("No adapter can read that link.")
         return
 
-    if adapter.id == "public" and not await db.get_bool("public_mode") and not is_admin:
+    if adapter.id in {"public", "auto"} and not await db.get_bool("public_mode") and not is_admin:
         await message.answer("Public link mode is off. Use a site that needs a login (/token or /login).")
         return
 
@@ -319,6 +458,29 @@ async def _extract_flow(message, url, db, cfg, secret, user, adapters, is_admin,
 async def on_document(message: Message, db: Database, cfg: Config, secret: SecretBox, user, adapters, is_admin):
     doc = message.document
     name = (doc.file_name or "").lower()
+
+    if name.endswith((".har", ".json")):
+        pending = pop_pending(message.from_user.id)
+        if not pending or pending.get("kind") != "learn":
+            await message.answer(
+                "A capture file needs a target first: send <code>/learn &lt;site id&gt; "
+                "&lt;batch link&gt;</code>, then the .har file."
+            )
+            return
+        if doc.file_size and doc.file_size > 40 * 1024 * 1024:
+            await message.answer("That capture is over 40 MB — trim it to the one request that matters.")
+            return
+        target = cfg.tmp_dir / f"har-{message.from_user.id}-{doc.file_unique_id[:10]}.json"
+        await message.bot.download(doc, destination=target)
+        try:
+            raw = target.read_text(encoding="utf-8", errors="ignore")
+        finally:
+            target.unlink(missing_ok=True)
+        await _learn_from_capture(
+            message, pending, raw, db, cfg, secret, user, adapters, is_admin, is_har=True
+        )
+        return
+
     if doc.file_size and doc.file_size > 4 * 1024 * 1024:
         await message.answer("That file is too big for a txt list (max 4 MB).")
         return
@@ -425,6 +587,8 @@ async def _start_series(bot, chat_id, job_id, db, cfg, secret, user, is_admin: b
         return
 
     headers = await download_headers(db, secret, tg_id, course.adapter)
+    if course.source and "Referer" not in headers:
+        headers["Referer"] = course.source
     status = await bot.send_message(
         chat_id,
         f"📤 Starting: {allowed} of {remaining} files left in this batch…",
@@ -489,6 +653,11 @@ async def on_text(message: Message, db: Database, cfg: Config, secret: SecretBox
     if pending:
         kind = pending.get("kind")
         parts = text.split(maxsplit=1)
+        if kind == "learn":
+            await _learn_from_capture(
+                message, pending, text, db, cfg, secret, user, adapters, is_admin, is_har=False
+            )
+            return
         if kind == "token" and len(parts) >= 2:
             await _save_token(message, db, secret, adapters, user, parts[0], parts[1])
             return
